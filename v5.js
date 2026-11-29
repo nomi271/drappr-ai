@@ -1,4 +1,4 @@
-/* Drappr AI v5: readable demo-speed navigation, named pickup/drop points, accept-load flow, return trip with stops */
+/* Drappr AI v7: real-speed navigation + Live GPS, named pickup/drop points, accept-load flow, return trip with stops */
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 const nearIdx=(co,p)=>{let bi=0,bd=1e18;co.forEach((c,i)=>{const d=(c[0]-p[0])**2+(c[1]-p[1])**2;if(d<bd){bd=d;bi=i}});return bi};
 
@@ -15,39 +15,85 @@ startNav=function(price){clearInterval(S.rt);S.price=price;$('#pn2').classList.a
   setTimeout(()=>{pe.classList.add('hidden');$('#pn3').classList.remove('hidden');
    runNav({co:S.coords,steps:S.steps,label:'Offer accepted at '+fmt(price)+'. Your driver is on the way.',done:()=>arrival()})},900)}};
 
-/* Navigation engine: slower, zoom chosen from speed so the map can load, pauses at stops */
+/* Navigation engine: real speed by default, x10 / x40 + skip for demos, Live GPS from the phone */
+S.mul=S.mul||1;
 function runNav(o){
  const co=o.co,cum=[0];for(let i=1;i<co.length;i++)cum.push(cum[i-1]+hav(co[i-1],co[i]));const total=cum[cum.length-1]||1;
  const st=o.steps.map(s=>({t:s.t,i:nearIdx(co,s.loc),stop:s.stop}));
+ if(S.watch!=null){navigator.geolocation.clearWatch(S.watch);S.watch=null}S.stopSim=false;
  if(S.tm)S.tm.remove();
  const el=document.createElement('div');el.className='truck-pin';el.textContent='🚚';
  const tm=S.tm=new maplibregl.Marker({element:el}).setLngLat(co[0]).addTo(map);
- map.getSource('route').setData(line(co));map.getSource('done').setData(line([]));
+ S.lineR=line(co);S.lineD=line([]);map.getSource('route').setData(S.lineR);map.getSource('done').setData(S.lineD);
  map.setPaintProperty('rd','line-color','#9fb3c0');
- const dur=S.navMs||clamp(total/1000*350,40000,90000),mps=total/(dur/1000),real=S.sec||total/15;
- const z=clamp(Math.log2(156543*Math.cos(co[0][1]*Math.PI/180)*90/mps),10.5,16.2),pitch=z>13?55:30,avg=total/1000/(real/3600);
- S.hd=null;$('#nStat').textContent=o.label;
+ const real=S.sec||total/15,mps0=total/real,cl=Math.cos(co[0][1]*Math.PI/180),avg=mps0*3.6;
+ const zt=()=>clamp(Math.log2(156543*cl*90/(mps0*S.mul)),10.5,16.8),pt=()=>S.z>14?60:S.z>12.5?45:30;
+ S.z=zt();S.hd=null;S.skipD=0;$('#nStat').textContent=o.label;
  let x=$('#nX');if(!x){x=document.createElement('p');x.id='nX';x.className='text-xs text-slate-500';$('#nStat').after(x)}
- x.textContent=`Demo speed ×${Math.round(real/(dur/1000))}. In real life this ${(total/1000).toFixed(0)} km trip takes about ${Math.floor(real/3600)} h ${Math.round(real%3600/60)} min.`;
- map.jumpTo({center:co[0],zoom:z,pitch,padding:camPad()});
- let t0=performance.now()+1200,hold=0,f=0;const seen=new Set();
+ const note=()=>{x.textContent=S.mul===1?`Real speed. This ${(total/1000).toFixed(0)} km trip takes about ${Math.floor(real/3600)} h ${Math.round(real%3600/60)} min. Use ×10, ×40 or Skip to move faster.`:`Demo ×${S.mul}. Real trip time: ${Math.floor(real/3600)} h ${Math.round(real%3600/60)} min.`};note();
+ const row=(id,after)=>{let r=$('#'+id);if(!r){r=document.createElement('div');r.id=id;r.className='flex gap-2';after.after(r)}return r};
+ const sb=row('spdBtns',x),kb=row('skipBtns',sb);
+ if(!sb.children.length){[['Real speed',1],['×10',10],['×40',40]].forEach(([t,v])=>{const b=document.createElement('button');b.type='button';b.textContent=t;b.dataset.v=v;b.className='btn2 flex-1 !py-1.5 text-sm';
+  b.onclick=()=>{S.mul=v;note();sb.querySelectorAll('button').forEach(q=>q.style.background=+q.dataset.v===v?'#F5A524':'')};sb.appendChild(b)})}
+ sb.querySelectorAll('button').forEach(q=>q.style.background=+q.dataset.v===S.mul?'#F5A524':'');
+ if(!kb.children.length){[['Skip 5 km',()=>S.skipD=5000],['Skip to end',()=>S.skipD=1e9],['📍 Live GPS',null]].forEach(([t,f],i)=>{const b=document.createElement('button');b.type='button';b.textContent=t;b.className='btn2 flex-1 !py-1.5 text-sm';if(f)b.onclick=f;kb.appendChild(b)})}
+ const gb=kb.lastChild;gb.textContent='📍 Live GPS';
+ const bn=$('#nDist').parentElement;bn.style.position='relative';let lv=$('#nLive');if(!lv){bn.insertAdjacentHTML('beforeend','<span id="nLive" style="position:absolute;right:12px;top:10px;font-size:11px;font-weight:700;letter-spacing:.08em;color:#fff;border-radius:999px;padding:2px 8px"></span>');lv=$('#nLive')}
+ const badge=g=>{lv.textContent=g?'● LIVE GPS':'▶ DEMO';lv.style.background=g?'#d6262c':'#64748b'};badge(false);
+ const live=()=>{if(!navigator.geolocation)return T('GPS is not available on this device.');
+  if(S.watch!=null){navigator.geolocation.clearWatch(S.watch);S.watch=null;gb.textContent='📍 Live GPS';badge(false);return T('Live GPS stopped.')}
+  S.stopSim=true;gb.textContent='■ Stop GPS';badge(true);T('Allow location access and keep this screen on.',4000);let prev=null;
+  S.watch=navigator.geolocation.watchPosition(g=>{const c=[g.coords.longitude,g.coords.latitude];
+   let hd=g.coords.heading;if((hd==null||isNaN(hd))&&prev&&hav(prev,c)>4)hd=bearing(prev,c);if(hd==null||isNaN(hd))hd=S.hd||0;if(!prev||hav(prev,c)>4)prev=c;
+   S.hd=S.hd==null?hd:S.hd+((((hd-S.hd+540)%360)-180)*.35);
+   tm.setLngLat(c);map.easeTo({center:c,bearing:S.hd,pitch:60,zoom:17,padding:camPad(),duration:900,easing:t=>t});
+   const i=nearIdx(co,c),off=hav(co[i],c),dd=cum[i];
+   $('#nSpd').textContent=g.coords.speed!=null?Math.round(g.coords.speed*3.6)+' km/h':'—';
+   $('#nPct').textContent=Math.round(dd/total*100)+'%';$('#nRem').textContent=((total-dd)/1000).toFixed(1)+' km';$('#nBar').style.width=dd/total*100+'%';
+   if(off>80){$('#nTxt').textContent='Off route ('+Math.round(off)+' m). Head back to the line.';$('#nDist').textContent='⚠'}
+   else{const k=st.findIndex(s=>s.i>i),s=st[k<0?st.length-1:k],dn=Math.max(0,cum[s.i]-dd);$('#nTxt').textContent=s.t;$('#nDist').textContent=dn>=1000?(dn/1000).toFixed(1)+' km':Math.round(dn/10)*10+' m'}
+  },()=>T('Allow location access for live GPS.'),{enableHighAccuracy:true,maximumAge:1000,timeout:20000})};
+ gb.onclick=live;
+ map.jumpTo({center:co[0],zoom:S.z,pitch:pt(),padding:camPad()});
+ let D=0,last=performance.now(),hold=0,f=0;const startAt=last+1200,seen=new Set();
  (function frame(now){
-  if(now<hold){requestAnimationFrame(frame);return}
-  const p=clamp((now-t0)/dur,0,1),d=p*total;
-  let lo=0,hi=cum.length-1;while(lo<hi-1){const m=(lo+hi)>>1;cum[m]<=d?lo=m:hi=m}
+  if(S.stopSim)return;
+  const dt=now-last;last=now;if(S.skipD){D=clamp(D+S.skipD,0,total);S.skipD=0}
+  if(now>=startAt&&now>=hold)D=clamp(D+dt/1000*mps0*S.mul,0,total);
+  const p=D/total,d=D;let lo=0,hi=cum.length-1;while(lo<hi-1){const m=(lo+hi)>>1;cum[m]<=d?lo=m:hi=m}
   const sl=(cum[hi]-cum[lo])||1,fr=(d-cum[lo])/sl,pos=[co[lo][0]+(co[hi][0]-co[lo][0])*fr,co[lo][1]+(co[hi][1]-co[lo][1])*fr],tb=bearing(co[lo],co[hi]);
-  S.hd=S.hd==null?tb:S.hd+((((tb-S.hd+540)%360)-180)*.06);
-  tm.setLngLat(pos);map.jumpTo({center:pos,bearing:S.hd,pitch,zoom:z,padding:camPad()});
-  if(f++%5===0)map.getSource('done').setData(line(co.slice(0,lo+1).concat([pos])));
+  S.hd=S.hd==null?tb:S.hd+((((tb-S.hd+540)%360)-180)*.06);S.z+=(zt()-S.z)*.05;
+  tm.setLngLat(pos);map.jumpTo({center:pos,bearing:S.hd,pitch:pt(),zoom:S.z,padding:camPad()});
+  if(f++%5===0){S.lineD=line(co.slice(0,lo+1).concat([pos]));map.getSource('done').setData(S.lineD)}
   const hit=st.findIndex((s,i)=>s.stop&&s.i<=lo&&!seen.has(i));
-  if(hit>=0&&p<1){seen.add(hit);hold=now+1800;t0+=1800;$('#nTxt').textContent='Now: '+st[hit].t;$('#nDist').textContent='Stop';requestAnimationFrame(frame);return}
-  let k=0;st.forEach((s,i)=>{if(s.i<=lo)k=i});const nx=Math.min(k+1,st.length-1),dn=Math.max(0,cum[st[nx].i]-d);
-  $('#nTxt').textContent=p>=1?'You have arrived':st[nx].t;$('#nDist').textContent=p>=1?'Arrived':(dn>=1000?(dn/1000).toFixed(1)+' km':Math.round(dn/10)*10+' m');
+  if(hit>=0&&p<1){seen.add(hit);hold=now+1800;$('#nTxt').textContent='Now: '+st[hit].t;$('#nDist').textContent='Stop'}
+  else{let k=0;st.forEach((s,i)=>{if(s.i<=lo)k=i});const nx=Math.min(k+1,st.length-1),dn=Math.max(0,cum[st[nx].i]-d);
+   if(now>=hold){$('#nTxt').textContent=p>=1?'You have arrived':st[nx].t;$('#nDist').textContent=p>=1?'Arrived':(dn>=1000?(dn/1000).toFixed(1)+' km':Math.round(dn/10)*10+' m')}}
   $('#nBar').style.width=p*100+'%';$('#nPct').textContent=Math.round(p*100)+'%';$('#nRem').textContent=((total-d)/1000).toFixed(1)+' km';
   $('#nSpd').textContent=p>=1?'0 km/h':Math.round(avg*(.9+.2*Math.sin(now/900)))+' km/h';
-  if(p>=1){map.easeTo({pitch:0,zoom:Math.min(z,11),duration:1500});if(o.done)o.done();return}
+  if(p>=1){lv.remove();map.easeTo({pitch:0,zoom:Math.min(S.z,11),duration:1500});if(o.done)o.done();return}
   requestAnimationFrame(frame)})(performance.now());
 }
+
+/* HD vector map (OpenFreeMap) + style switcher: Map / Satellite / Classic */
+const RASTER=(t,a)=>({version:8,sources:{r:{type:'raster',tiles:[t],tileSize:256,maxzoom:19,attribution:a}},layers:[{id:'r',type:'raster',source:'r'}]});
+const STYLES={vector:'https://tiles.openfreemap.org/styles/liberty',sat:RASTER('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}','Imagery © Esri'),classic:RASTER('https://tile.openstreetmap.org/{z}/{x}/{y}.png','© OpenStreetMap contributors')};
+const STYLE_LABEL={vector:'🗺 Map',sat:'🛰 Satellite',classic:'🧭 Classic'};
+function addRouteLayers(){
+ if(!map.getSource('route')){map.addSource('route',{type:'geojson',data:S.lineR||line([])});map.addSource('done',{type:'geojson',data:S.lineD||line([])});
+  const sym=(map.getStyle().layers.find(l=>l.type==='symbol')||{}).id;
+  [['rc','route',{'line-color':'#0b1a24','line-width':10,'line-opacity':.85}],['rl','route',{'line-color':'#12A594','line-width':6}],['rd','done',{'line-color':'#9fb3c0','line-width':6}]]
+   .forEach(([id,src,paint])=>map.addLayer({id,source:src,type:'line',layout:{'line-cap':'round','line-join':'round'},paint},sym))}}
+function englishLabels(){map.getStyle().layers.forEach(l=>{if(l.layout&&l.layout['text-field'])map.setLayoutProperty(l.id,'text-field',['coalesce',['get','name:en'],['get','name:latin'],['get','name']])})}
+const _imv=initMap;
+initMap=async function(){await _imv();
+ document.querySelectorAll('.maplibregl-ctrl-group button[title="Satellite"]').forEach(b=>b.parentElement.remove());
+ const box=document.createElement('div');box.className='maplibregl-ctrl maplibregl-ctrl-group';const b=document.createElement('button');b.type='button';b.style.cssText='width:auto;padding:0 10px;font-size:13px;font-weight:600';box.appendChild(b);
+ const apply=n=>{S.styleName=n;b.textContent=STYLE_LABEL[n];map.once('style.load',()=>{addRouteLayers();if(n==='vector'){S.vecOK=true;englishLabels()}});map.setStyle(STYLES[n],{diff:false})};
+ b.onclick=()=>{const o=['vector','sat','classic'];apply(o[(o.indexOf(S.styleName)+1)%3])};
+ map.addControl({onAdd:()=>box,onRemove:()=>box.remove()},'top-right');
+ b.textContent=STYLE_LABEL.vector;S.styleName='vector';
+ map.on('load',()=>{apply('vector');setTimeout(()=>{if(!S.vecOK&&S.styleName==='vector'){T('HD map unavailable, using the classic map.');apply('classic')}},9000)})};
 
 /* Return trip: named loads, accept, then drive with stops */
 const _ar5=arrival;
